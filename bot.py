@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Deque, Optional
 
 from telegram import Bot
+from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.request import HTTPXRequest
 
 
@@ -87,7 +88,11 @@ class HostMetrics:
 class MonitorBot:
     def __init__(self) -> None:
         self.token = self._must_env("TG_BOT_TOKEN")
-        self.chat_id = self._must_env("TG_CHAT_ID")
+        raw_chat_id = self._must_env("TG_CHAT_ID").strip()
+        if raw_chat_id.lstrip("-").isdigit():
+            self.chat_id: int | str = int(raw_chat_id)
+        else:
+            self.chat_id = raw_chat_id
 
         self.report_interval_minutes = int(os.getenv("REPORT_INTERVAL_MINUTES", "15"))
         self.sample_interval_seconds = int(os.getenv("SAMPLE_INTERVAL_SECONDS", "60"))
@@ -117,8 +122,25 @@ class MonitorBot:
             raise RuntimeError(f"missing required env var: {name}")
         return value
 
-    async def send(self, text: str) -> None:
-        await self.bot.send_message(chat_id=self.chat_id, text=text)
+    async def send(self, text: str) -> bool:
+        try:
+            await self.bot.send_message(chat_id=self.chat_id, text=text)
+            return True
+        except BadRequest as exc:
+            logging.error(
+                "Telegram BadRequest: %s. Check TG_CHAT_ID and ensure bot is added to chat.",
+                exc,
+            )
+            return False
+        except Forbidden as exc:
+            logging.error(
+                "Telegram Forbidden: %s. Bot likely has no permission to write in this chat.",
+                exc,
+            )
+            return False
+        except TelegramError as exc:
+            logging.exception("Telegram request failed: %s", exc)
+            return False
 
     async def maybe_send_alerts(self, cpu: float, mem: float, now: float) -> None:
         cooldown = self.alert_cooldown_minutes * 60
@@ -165,7 +187,9 @@ class MonitorBot:
         self.samples.clear()
 
     async def run(self) -> None:
-        await self.send("Host monitor started")
+        startup_sent = await self.send("Host monitor started")
+        if not startup_sent:
+            logging.warning("Startup message was not delivered.")
 
         while True:
             now = time.time()
