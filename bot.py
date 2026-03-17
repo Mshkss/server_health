@@ -1,0 +1,195 @@
+import asyncio
+import logging
+import os
+import time
+from collections import deque
+from dataclasses import dataclass
+from typing import Deque, Optional
+
+from telegram import Bot
+from telegram.request import HTTPXRequest
+
+
+@dataclass
+class CpuTimes:
+    idle: int
+    total: int
+
+
+@dataclass
+class Sample:
+    ts: float
+    cpu: float
+    mem: float
+
+
+class HostMetrics:
+    def __init__(self, proc_root: str = "/proc") -> None:
+        self.proc_root = proc_root
+
+    def _read_proc_stat(self) -> CpuTimes:
+        path = os.path.join(self.proc_root, "stat")
+        with open(path, "r", encoding="utf-8") as f:
+            first = f.readline().strip()
+
+        parts = first.split()
+        if not parts or parts[0] != "cpu":
+            raise RuntimeError("unexpected /proc/stat format")
+
+        values = [int(v) for v in parts[1:]]
+        idle = values[3] + (values[4] if len(values) > 4 else 0)
+        total = sum(values)
+        return CpuTimes(idle=idle, total=total)
+
+    def _read_mem_percent(self) -> float:
+        path = os.path.join(self.proc_root, "meminfo")
+        mem_total_kb: Optional[int] = None
+        mem_available_kb: Optional[int] = None
+
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    mem_total_kb = int(line.split()[1])
+                elif line.startswith("MemAvailable:"):
+                    mem_available_kb = int(line.split()[1])
+
+        if not mem_total_kb or mem_available_kb is None:
+            raise RuntimeError("failed to parse /proc/meminfo")
+
+        used_kb = mem_total_kb - mem_available_kb
+        return (used_kb / mem_total_kb) * 100.0
+
+    def read_loadavg(self) -> tuple[float, float, float]:
+        path = os.path.join(self.proc_root, "loadavg")
+        with open(path, "r", encoding="utf-8") as f:
+            parts = f.readline().split()
+        if len(parts) < 3:
+            raise RuntimeError("failed to parse /proc/loadavg")
+        return float(parts[0]), float(parts[1]), float(parts[2])
+
+    def sample(self, prev: Optional[CpuTimes]) -> tuple[float, float, CpuTimes]:
+        current = self._read_proc_stat()
+        mem_percent = self._read_mem_percent()
+
+        if prev is None:
+            cpu_percent = 0.0
+        else:
+            idle_delta = current.idle - prev.idle
+            total_delta = current.total - prev.total
+            if total_delta <= 0:
+                cpu_percent = 0.0
+            else:
+                cpu_percent = (1.0 - (idle_delta / total_delta)) * 100.0
+
+        return cpu_percent, mem_percent, current
+
+
+class MonitorBot:
+    def __init__(self) -> None:
+        self.token = self._must_env("TG_BOT_TOKEN")
+        self.chat_id = self._must_env("TG_CHAT_ID")
+
+        self.report_interval_minutes = int(os.getenv("REPORT_INTERVAL_MINUTES", "15"))
+        self.sample_interval_seconds = int(os.getenv("SAMPLE_INTERVAL_SECONDS", "60"))
+        self.cpu_alert_threshold = float(os.getenv("CPU_ALERT_THRESHOLD", "50"))
+        self.mem_alert_threshold = float(os.getenv("MEM_ALERT_THRESHOLD", "50"))
+        self.alert_cooldown_minutes = int(os.getenv("ALERT_COOLDOWN_MINUTES", "15"))
+        self.proc_root = os.getenv("HOST_PROC", "/host/proc")
+
+        proxy_url = os.getenv("ALL_PROXY")
+        if proxy_url:
+            request = HTTPXRequest(proxy=proxy_url)
+        else:
+            request = HTTPXRequest()
+
+        self.bot = Bot(token=self.token, request=request)
+        self.metrics = HostMetrics(proc_root=self.proc_root)
+
+        self.samples: Deque[Sample] = deque()
+        self.prev_cpu_times: Optional[CpuTimes] = None
+        self.last_cpu_alert_ts: float = 0.0
+        self.last_mem_alert_ts: float = 0.0
+
+    @staticmethod
+    def _must_env(name: str) -> str:
+        value = os.getenv(name)
+        if not value:
+            raise RuntimeError(f"missing required env var: {name}")
+        return value
+
+    async def send(self, text: str) -> None:
+        await self.bot.send_message(chat_id=self.chat_id, text=text)
+
+    async def maybe_send_alerts(self, cpu: float, mem: float, now: float) -> None:
+        cooldown = self.alert_cooldown_minutes * 60
+
+        if cpu >= self.cpu_alert_threshold and now - self.last_cpu_alert_ts >= cooldown:
+            self.last_cpu_alert_ts = now
+            await self.send(
+                f"CPU alert: {cpu:.1f}% (threshold {self.cpu_alert_threshold:.1f}%)"
+            )
+
+        if mem >= self.mem_alert_threshold and now - self.last_mem_alert_ts >= cooldown:
+            self.last_mem_alert_ts = now
+            await self.send(
+                f"RAM alert: {mem:.1f}% (threshold {self.mem_alert_threshold:.1f}%)"
+            )
+
+    def _trim_samples(self, now: float) -> None:
+        window = self.report_interval_minutes * 60
+        while self.samples and now - self.samples[0].ts > window:
+            self.samples.popleft()
+
+    async def maybe_send_report(self, now: float) -> None:
+        if not self.samples:
+            return
+
+        oldest = self.samples[0]
+        window = self.report_interval_minutes * 60
+        if now - oldest.ts < window:
+            return
+
+        avg_cpu = sum(s.cpu for s in self.samples) / len(self.samples)
+        avg_mem = sum(s.mem for s in self.samples) / len(self.samples)
+        l1, l5, l15 = self.metrics.read_loadavg()
+
+        text = (
+            f"Host report ({self.report_interval_minutes}m avg)\n"
+            f"CPU avg: {avg_cpu:.1f}%\n"
+            f"RAM avg: {avg_mem:.1f}%\n"
+            f"Load avg: {l1:.2f} / {l5:.2f} / {l15:.2f}\n"
+            f"Samples: {len(self.samples)}"
+        )
+        await self.send(text)
+
+        self.samples.clear()
+
+    async def run(self) -> None:
+        await self.send("Host monitor started")
+
+        while True:
+            now = time.time()
+            had_prev = self.prev_cpu_times is not None
+            cpu, mem, self.prev_cpu_times = self.metrics.sample(self.prev_cpu_times)
+
+            if had_prev:
+                self.samples.append(Sample(ts=now, cpu=cpu, mem=mem))
+
+            self._trim_samples(now)
+            await self.maybe_send_alerts(cpu=cpu, mem=mem, now=now)
+            await self.maybe_send_report(now=now)
+
+            await asyncio.sleep(self.sample_interval_seconds)
+
+
+async def main() -> None:
+    logging.basicConfig(
+        level=os.getenv("LOG_LEVEL", "INFO"),
+        format="%(asctime)s %(levelname)s %(message)s",
+    )
+    bot = MonitorBot()
+    await bot.run()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

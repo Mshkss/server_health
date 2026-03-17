@@ -1,0 +1,2 @@
+python-telegram-bot[socks]==22.1
+requests[socks]==2.32.5

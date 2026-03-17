@@ -1,0 +1,15 @@
+services:
+  server-health-bot:
+    build: .
+    container_name: server-health-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - HOST_PROC=/host/proc
+      - ALL_PROXY=${ALL_PROXY}
+      - NO_PROXY=${NO_PROXY:-localhost,127.0.0.1}
+    volumes:
+      - /proc:/host/proc:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
