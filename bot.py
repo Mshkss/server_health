@@ -60,6 +60,9 @@ class HostMetrics:
         used_kb = mem_total_kb - mem_available_kb
         return (used_kb / mem_total_kb) * 100.0
 
+    def read_mem_percent(self) -> float:
+        return self._read_mem_percent()
+
     def read_loadavg(self) -> tuple[float, float, float]:
         path = os.path.join(self.proc_root, "loadavg")
         with open(path, "r", encoding="utf-8") as f:
@@ -96,6 +99,7 @@ class MonitorBot:
 
         self.report_interval_minutes = int(os.getenv("REPORT_INTERVAL_MINUTES", "15"))
         self.sample_interval_seconds = int(os.getenv("SAMPLE_INTERVAL_SECONDS", "60"))
+        self.command_poll_seconds = int(os.getenv("COMMAND_POLL_SECONDS", "5"))
         self.cpu_alert_threshold = float(os.getenv("CPU_ALERT_THRESHOLD", "50"))
         self.mem_alert_threshold = float(os.getenv("MEM_ALERT_THRESHOLD", "50"))
         self.alert_cooldown_minutes = int(os.getenv("ALERT_COOLDOWN_MINUTES", "15"))
@@ -111,9 +115,12 @@ class MonitorBot:
         self.metrics = HostMetrics(proc_root=self.proc_root)
 
         self.samples: Deque[Sample] = deque()
+        self.last_sample: Optional[Sample] = None
         self.prev_cpu_times: Optional[CpuTimes] = None
         self.last_cpu_alert_ts: float = 0.0
         self.last_mem_alert_ts: float = 0.0
+        self.updates_offset: Optional[int] = None
+        self.last_report_ts: float = time.time()
 
     @staticmethod
     def _must_env(name: str) -> str:
@@ -157,18 +164,12 @@ class MonitorBot:
                 f"RAM alert: {mem:.1f}% (threshold {self.mem_alert_threshold:.1f}%)"
             )
 
-    def _trim_samples(self, now: float) -> None:
-        window = self.report_interval_minutes * 60
-        while self.samples and now - self.samples[0].ts > window:
-            self.samples.popleft()
-
     async def maybe_send_report(self, now: float) -> None:
         if not self.samples:
             return
 
-        oldest = self.samples[0]
         window = self.report_interval_minutes * 60
-        if now - oldest.ts < window:
+        if now - self.last_report_ts < window:
             return
 
         avg_cpu = sum(s.cpu for s in self.samples) / len(self.samples)
@@ -185,11 +186,61 @@ class MonitorBot:
         await self.send(text)
 
         self.samples.clear()
+        self.last_report_ts = now
+
+    async def _send_check_report(self) -> None:
+        l1, l5, l15 = self.metrics.read_loadavg()
+        if self.last_sample is None:
+            text = (
+                "Check report\n"
+                "CPU: n/a (wait ~1 minute for first sample)\n"
+                f"RAM: {self.metrics.read_mem_percent():.1f}%\n"
+                f"Load avg: {l1:.2f} / {l5:.2f} / {l15:.2f}"
+            )
+        else:
+            text = (
+                "Check report\n"
+                f"CPU: {self.last_sample.cpu:.1f}%\n"
+                f"RAM: {self.last_sample.mem:.1f}%\n"
+                f"Load avg: {l1:.2f} / {l5:.2f} / {l15:.2f}"
+            )
+        await self.send(text)
+
+    async def command_loop(self) -> None:
+        if not isinstance(self.chat_id, int):
+            logging.warning("Command loop disabled: TG_CHAT_ID must be numeric for /check.")
+            return
+
+        while True:
+            try:
+                updates = await self.bot.get_updates(
+                    offset=self.updates_offset,
+                    timeout=20,
+                    allowed_updates=["message"],
+                )
+                for upd in updates:
+                    self.updates_offset = upd.update_id + 1
+                    msg = upd.effective_message
+                    if msg is None or msg.chat is None:
+                        continue
+                    if msg.chat.id != self.chat_id:
+                        continue
+                    text = (msg.text or "").strip().lower()
+                    if text in ("/check", "/status"):
+                        await self._send_check_report()
+            except TelegramError as exc:
+                logging.exception("Command loop failed: %s", exc)
+                await asyncio.sleep(5)
+                continue
+
+            await asyncio.sleep(self.command_poll_seconds)
 
     async def run(self) -> None:
         startup_sent = await self.send("Host monitor started")
         if not startup_sent:
             logging.warning("Startup message was not delivered.")
+
+        asyncio.create_task(self.command_loop())
 
         while True:
             now = time.time()
@@ -197,9 +248,10 @@ class MonitorBot:
             cpu, mem, self.prev_cpu_times = self.metrics.sample(self.prev_cpu_times)
 
             if had_prev:
-                self.samples.append(Sample(ts=now, cpu=cpu, mem=mem))
+                sample = Sample(ts=now, cpu=cpu, mem=mem)
+                self.samples.append(sample)
+                self.last_sample = sample
 
-            self._trim_samples(now)
             await self.maybe_send_alerts(cpu=cpu, mem=mem, now=now)
             await self.maybe_send_report(now=now)
 
